@@ -80,3 +80,70 @@ fn test_img_buffer_with_wrong_filepath() {
     tx2.send(ThreadMessage::Close).unwrap();
     rx1.recv().unwrap();
 }
+
+#[test]
+fn test_img_buffer_with_scoped_path_borrow() {
+    let img_filepaths = [PathBuf::from("test/assets/photo/sawayaka256.jpg")];
+
+    std::thread::scope(|s| {
+        let (tx1, rx1) = mpsc::channel();
+        let (tx2, rx2) = mpsc::channel();
+        let handle = s.spawn(move || {
+            image_buffer_from_filepath(tx1, rx2);
+        });
+
+        tx2.send(ThreadMessage::Filepath(img_filepaths[0].as_path()))
+            .unwrap();
+        match rx1.recv().unwrap() {
+            ThreadMessage::ImageBuffer(ib) => {
+                let img_buf = ib.expect("Expected Ok(ImageBuffer), got error");
+                assert_eq!(img_buf.width, 256);
+                assert_eq!(img_buf.height, 256);
+            }
+            _ => panic!(),
+        }
+
+        tx2.send(ThreadMessage::Close).unwrap();
+        assert!(matches!(rx1.recv().unwrap(), ThreadMessage::Close));
+        handle.join().unwrap();
+    });
+}
+
+#[test]
+fn test_img_buffer_exits_when_sender_dropped() {
+    std::thread::scope(|s| {
+        let (tx1, rx1) = mpsc::channel::<ThreadMessage<&Path>>();
+        let (tx2, rx2) = mpsc::channel::<ThreadMessage<&Path>>();
+        let handle = s.spawn(move || {
+            image_buffer_from_filepath(tx1, rx2);
+        });
+
+        drop(tx2);
+        assert!(rx1.recv().is_err());
+        handle.join().unwrap();
+    });
+}
+
+#[test]
+fn test_img_buffer_exits_when_receiver_dropped() {
+    let img_filepaths = [PathBuf::from("test/assets/photo/sawayaka256.jpg")];
+
+    std::thread::scope(|s| {
+        let (tx1, rx1) = mpsc::channel();
+        let (tx2, rx2) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let handle = s.spawn(move || {
+            image_buffer_from_filepath(tx1, rx2);
+            let _ = done_tx.send(());
+        });
+
+        drop(rx1);
+        tx2.send(ThreadMessage::Filepath(img_filepaths[0].as_path()))
+            .unwrap();
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("worker thread should exit promptly after tx.send() fails");
+        drop(tx2);
+        handle.join().unwrap();
+    });
+}
