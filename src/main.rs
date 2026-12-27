@@ -178,11 +178,13 @@ fn image_buffer_from_filepath<P>(
     P: AsRef<Path>,
 {
     loop {
-        let received_data = rx.recv().unwrap();
+        let Ok(received_data) = rx.recv() else {
+            return;
+        };
         let filepath = match received_data {
             ThreadMessage::Filepath(p) => p,
             ThreadMessage::Close => {
-                tx.send(ThreadMessage::Close).unwrap();
+                let _ = tx.send(ThreadMessage::Close);
                 return;
             }
             _ => panic!("Received invalid message from main"),
@@ -191,18 +193,26 @@ fn image_buffer_from_filepath<P>(
         let img = match image::open(&filepath) {
             Ok(i) => i,
             Err(e) => {
-                tx.send(ThreadMessage::ImageBuffer(Err(ImageBufferError::from(e))))
-                    .unwrap();
+                if tx
+                    .send(ThreadMessage::ImageBuffer(Err(ImageBufferError::from(e))))
+                    .is_err()
+                {
+                    return;
+                }
                 continue;
             }
         };
         let rgb = match img.as_rgb8() {
             Some(r) => r,
             None => {
-                tx.send(ThreadMessage::ImageBuffer(Err(
-                    ImageBufferError::RgbParseError,
-                )))
-                .unwrap();
+                if tx
+                    .send(ThreadMessage::ImageBuffer(Err(
+                        ImageBufferError::RgbParseError,
+                    )))
+                    .is_err()
+                {
+                    return;
+                }
                 continue;
             }
         };
@@ -226,12 +236,16 @@ fn image_buffer_from_filepath<P>(
             }
         });
 
-        tx.send(ThreadMessage::ImageBuffer(Ok(ImgBuf {
-            buf,
-            width: width as usize,
-            height: height as usize,
-        })))
-        .unwrap()
+        if tx
+            .send(ThreadMessage::ImageBuffer(Ok(ImgBuf {
+                buf,
+                width: width as usize,
+                height: height as usize,
+            })))
+            .is_err()
+        {
+            return;
+        }
     }
 }
 
@@ -281,100 +295,103 @@ fn main() {
     img_filepaths.shuffle(&mut rng);
 
     // use threads to prepare image buffer before it is needed
-    let (tx_to_main, rx_from_buf_func) = mpsc::channel();
-    let (tx_to_buf_func, rx_from_main) = mpsc::channel();
-    rayon::spawn(move || {
-        image_buffer_from_filepath(tx_to_main, rx_from_main);
-    });
+    std::thread::scope(|s| {
+        // create channels inside the scope so they drop before join if main panics
+        let (tx_to_main, rx_from_buf_func) = mpsc::channel();
+        let (tx_to_buf_func, rx_from_main) = mpsc::channel();
+        s.spawn(move || {
+            image_buffer_from_filepath(tx_to_main, rx_from_main);
+        });
 
-    // load first image before opening window
-    let mut img_buf: ImgBuf;
-    let mut img_idx = 0;
-    tx_to_buf_func
-        .send(ThreadMessage::Filepath(img_filepaths[img_idx].clone()))
-        .unwrap();
-    loop {
-        let res = rx_from_buf_func.recv().unwrap();
-        match res {
-            ThreadMessage::ImageBuffer(img_buf_result) => match img_buf_result {
-                Ok(ib) => {
-                    img_buf = ib;
-                    img_idx = (img_idx + 1) % img_filepaths.len();
-                    tx_to_buf_func
-                        .send(ThreadMessage::Filepath(img_filepaths[img_idx].clone()))
-                        .unwrap();
-                    break;
-                }
-                Err(_) => {
-                    img_idx = (img_idx + 1) % img_filepaths.len();
-                    if img_idx == 0 {
-                        panic!("Failed to read all of found images");
-                    }
-                    tx_to_buf_func
-                        .send(ThreadMessage::Filepath(img_filepaths[img_idx].clone()))
-                        .unwrap();
-                }
-            },
-            _ => panic!("Received invalid message from image buffer function"),
-        }
-    }
-
-    let mut window = new_window(size);
-    let mut interval_sec: f32 = 5.0;
-    let mut next_img_buf = ImgBuf {
-        buf: vec![0; 1],
-        width: 1,
-        height: 1,
-    };
-    let mut start_time = SystemTime::now();
-    while window.is_open() && !window.is_key_down(Key::Escape) {
-        if window.is_key_pressed(Key::Up, KeyRepeat::No)
-            || window.is_key_pressed(Key::Right, KeyRepeat::No)
-        {
-            interval_sec = 0.5f32.max(interval_sec - 0.5);
-            info!("Speed up: {interval_sec}s")
-        } else if window.is_key_pressed(Key::Down, KeyRepeat::No)
-            || window.is_key_pressed(Key::Left, KeyRepeat::No)
-        {
-            interval_sec += 0.5;
-            info!("Speed down: {interval_sec}s");
-        }
-
-        // If receiving buffer here, we have to `clone` this value again when
-        // setting time passes, in the following process. However, it's good to
-        // make full use of free time to read the next image buffer.
-        if let Ok(res) = rx_from_buf_func.try_recv() {
+        // load first image before opening window
+        let mut img_buf: ImgBuf;
+        let mut img_idx = 0;
+        tx_to_buf_func
+            .send(ThreadMessage::Filepath(img_filepaths[img_idx].as_path()))
+            .unwrap();
+        loop {
+            let res = rx_from_buf_func.recv().unwrap();
             match res {
                 ThreadMessage::ImageBuffer(img_buf_result) => match img_buf_result {
-                    Ok(ib) => next_img_buf = ib,
-                    Err(e) => {
-                        // try to read next image of next image
-                        info!("error: {e:?}");
+                    Ok(ib) => {
+                        img_buf = ib;
                         img_idx = (img_idx + 1) % img_filepaths.len();
                         tx_to_buf_func
-                            .send(ThreadMessage::Filepath(img_filepaths[img_idx].clone()))
+                            .send(ThreadMessage::Filepath(img_filepaths[img_idx].as_path()))
+                            .unwrap();
+                        break;
+                    }
+                    Err(_) => {
+                        img_idx = (img_idx + 1) % img_filepaths.len();
+                        if img_idx == 0 {
+                            panic!("Failed to read all of found images");
+                        }
+                        tx_to_buf_func
+                            .send(ThreadMessage::Filepath(img_filepaths[img_idx].as_path()))
                             .unwrap();
                     }
                 },
                 _ => panic!("Received invalid message from image buffer function"),
             }
+        }
+
+        let mut window = new_window(size);
+        let mut interval_sec: f32 = 5.0;
+        let mut next_img_buf = ImgBuf {
+            buf: vec![0; 1],
+            width: 1,
+            height: 1,
         };
+        let mut start_time = SystemTime::now();
+        while window.is_open() && !window.is_key_down(Key::Escape) {
+            if window.is_key_pressed(Key::Up, KeyRepeat::No)
+                || window.is_key_pressed(Key::Right, KeyRepeat::No)
+            {
+                interval_sec = 0.5f32.max(interval_sec - 0.5);
+                info!("Speed up: {interval_sec}s")
+            } else if window.is_key_pressed(Key::Down, KeyRepeat::No)
+                || window.is_key_pressed(Key::Left, KeyRepeat::No)
+            {
+                interval_sec += 0.5;
+                info!("Speed down: {interval_sec}s");
+            }
 
-        if start_time.elapsed().unwrap() >= Duration::from_secs_f32(interval_sec) {
-            img_idx = (img_idx + 1) % img_filepaths.len();
-            img_buf = next_img_buf.clone();
-            tx_to_buf_func
-                .send(ThreadMessage::Filepath(img_filepaths[img_idx].clone()))
-                .unwrap();
-            start_time = SystemTime::now();
-        }
-        match window.update_with_buffer(&img_buf.buf, img_buf.width, img_buf.height) {
-            Ok(_) => {}
-            Err(e) => panic!("{}", e),
-        }
-    }
+            // If receiving buffer here, we have to `clone` this value again when
+            // setting time passes, in the following process. However, it's good to
+            // make full use of free time to read the next image buffer.
+            if let Ok(res) = rx_from_buf_func.try_recv() {
+                match res {
+                    ThreadMessage::ImageBuffer(img_buf_result) => match img_buf_result {
+                        Ok(ib) => next_img_buf = ib,
+                        Err(e) => {
+                            // try to read next image of next image
+                            info!("error: {e:?}");
+                            img_idx = (img_idx + 1) % img_filepaths.len();
+                            tx_to_buf_func
+                                .send(ThreadMessage::Filepath(img_filepaths[img_idx].as_path()))
+                                .unwrap();
+                        }
+                    },
+                    _ => panic!("Received invalid message from image buffer function"),
+                }
+            };
 
-    // close thread
-    tx_to_buf_func.send(ThreadMessage::Close).unwrap();
-    rx_from_buf_func.recv().unwrap();
+            if start_time.elapsed().unwrap() >= Duration::from_secs_f32(interval_sec) {
+                img_idx = (img_idx + 1) % img_filepaths.len();
+                img_buf = next_img_buf.clone();
+                tx_to_buf_func
+                    .send(ThreadMessage::Filepath(img_filepaths[img_idx].as_path()))
+                    .unwrap();
+                start_time = SystemTime::now();
+            }
+            match window.update_with_buffer(&img_buf.buf, img_buf.width, img_buf.height) {
+                Ok(_) => {}
+                Err(e) => panic!("{}", e),
+            }
+        }
+
+        // close thread
+        tx_to_buf_func.send(ThreadMessage::Close).unwrap();
+        rx_from_buf_func.recv().unwrap();
+    });
 }
